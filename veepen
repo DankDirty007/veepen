@@ -1,0 +1,333 @@
+# Safe Proxy Web App — GitHub‑ready starter
+
+A minimal, **opt‑in allowlisted** HTTP proxy with a simple front end. Drop these files into a new GitHub repo and it will run locally or on most Node hosts. It’s designed for legitimate use (testing, debugging, fetching public docs) — **not** to bypass paywalls, terms of service, or network controls.
+
+> ⚠️ **Safety by default**: This is **not** an open proxy. It only forwards to domains you explicitly allow via `ALLOWLIST` (comma‑separated). Only `GET` and `HEAD` are supported.
+
+---
+
+## Project tree
+
+```
+proxy-site/
+├─ package.json
+├─ server.js
+├─ .env.example
+├─ README.md
+└─ public/
+   └─ index.html
+```
+
+---
+
+## package.json
+
+```json
+{
+  "name": "safe-proxy-site",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18.17" },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "NODE_ENV=development node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.3.1",
+    "helmet": "^7.1.0",
+    "morgan": "^1.10.0"
+  }
+}
+```
+
+---
+
+## .env.example
+
+```bash
+# Server port
+PORT=3000
+
+# Comma-separated list of domains you allow to be proxied
+# Examples: example.org,developer.mozilla.org,jsonplaceholder.typicode.com
+ALLOWLIST=example.org
+
+# Optional: limit requests per IP per 15 minutes (default 300)
+RATE_LIMIT=300
+```
+
+---
+
+## server.js
+
+```js
+import express from 'express';
+import helmet from 'helmet';
+import morgan from 'morgan';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import rateLimit from 'express-rate-limit';
+import { Readable } from 'node:stream';
+
+// Node 18+ has global fetch (undici)
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const RATE_LIMIT_VALUE = Number(process.env.RATE_LIMIT || 300);
+
+// Parse allowlist once at boot
+const parseAllowlist = (raw) =>
+  (raw || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+let ALLOWLIST = new Set(parseAllowlist(process.env.ALLOWLIST));
+
+// Basic hardening
+app.use(helmet({
+  crossOriginEmbedderPolicy: false,
+  contentSecurityPolicy: false
+}));
+app.use(morgan('tiny'));
+app.use(cors({
+  origin: (origin, cb) => cb(null, true),
+  credentials: false
+}));
+
+// Rate limit
+app.use('/proxy', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: RATE_LIMIT_VALUE,
+  standardHeaders: true,
+  legacyHeaders: false
+}));
+
+// Serve static front-end
+app.use(express.static('public'));
+
+// Helper: validate and normalize URL, and enforce allowlist
+function normalizeAndCheck(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (!['http:', 'https:'].includes(u.protocol)) {
+      throw new Error('Only http/https supported');
+    }
+    const host = u.hostname.toLowerCase();
+
+    // If allowlist is empty, deny everything
+    if (!ALLOWLIST.size) {
+      throw new Error('Proxy not configured: empty allowlist');
+    }
+
+    // Exact hostname match OR allowlist entry being a parent domain (e.g., example.org allows sub.example.org)
+    const isAllowed = Array.from(ALLOWLIST).some((allowed) => {
+      return host === allowed || host.endsWith('.' + allowed);
+    });
+
+    if (!isAllowed) {
+      throw new Error(`Host not allowed: ${host}`);
+    }
+
+    return u;
+  } catch (err) {
+    const e = new Error('Invalid or disallowed URL');
+    e.status = 400;
+    e.details = err.message;
+    throw e;
+  }
+}
+
+// Proxy endpoint — GET/HEAD only, no request body forwarded.
+app.all('/proxy', async (req, res) => {
+  try {
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      return res.status(405).set('Allow', 'GET, HEAD').send('Method Not Allowed');
+    }
+
+    const targetParam = req.query.url;
+    if (!targetParam) {
+      return res.status(400).send('Missing url query param');
+    }
+
+    const targetUrl = normalizeAndCheck(targetParam);
+
+    // Build headers to forward (strip sensitive ones)
+    const hopByHop = new Set([
+      'connection', 'proxy-connection', 'keep-alive', 'transfer-encoding',
+      'upgrade', 'proxy-authenticate', 'proxy-authorization', 'te'
+    ]);
+
+    const fwdHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const key = k.toLowerCase();
+      if (hopByHop.has(key)) continue;
+      if (key.startsWith('cookie')) continue; // do not forward cookies
+      if (key.startsWith('authorization')) continue; // no auth forwarding
+      // Preserve user-agent if present
+      if (['user-agent', 'accept', 'accept-language', 'accept-encoding'].includes(key)) {
+        fwdHeaders[key] = v;
+      }
+    }
+
+    const upstream = await fetch(targetUrl, {
+      method: req.method,
+      headers: fwdHeaders,
+      redirect: 'follow'
+    });
+
+    // Mirror status and most headers (filtering)
+    res.status(upstream.status);
+
+    upstream.headers.forEach((value, key) => {
+      const k = key.toLowerCase();
+      if (['set-cookie', 'content-security-policy', 'x-frame-options'].includes(k)) return; // avoid breaking embed
+      res.setHeader(key, value);
+    });
+
+    // CORS so the browser can read it (if you fetch from front-end)
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    if (req.method === 'HEAD' || upstream.status === 204) {
+      return res.end();
+    }
+
+    if (!upstream.body) {
+      return res.end();
+    }
+
+    // Stream body to client
+    const nodeStream = Readable.fromWeb(upstream.body);
+    nodeStream.pipe(res);
+  } catch (err) {
+    const status = err.status || 500;
+    res.status(status).json({
+      error: 'Proxy error',
+      message: err.details || err.message || 'Unknown error'
+    });
+  }
+});
+
+// Health check
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+app.listen(PORT, () => {
+  console.log(`Safe proxy listening on http://localhost:${PORT}`);
+});
+```
+
+---
+
+## public/index.html
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Safe Proxy</title>
+    <style>
+      :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+      body { display: grid; gap: 1rem; place-items: start; padding: 2rem; max-width: 900px; margin: 0 auto; }
+      .card { border: 1px solid #ddd; border-radius: 14px; padding: 1rem 1.25rem; box-shadow: 0 2px 10px rgba(0,0,0,.04); width: 100%; }
+      label { font-weight: 600; }
+      input[type=url] { width: 100%; padding: .7rem .9rem; border: 1px solid #ccc; border-radius: 10px; font-size: 1rem; }
+      button { padding: .7rem 1rem; border: 0; border-radius: 10px; cursor: pointer; font-weight: 600; }
+      button.primary { background: black; color: white; }
+      .row { display: flex; gap: .6rem; align-items: center; }
+      .hint { color: #555; font-size: .9rem; }
+      iframe { width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 14px; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Safe Proxy</h1>
+      <p class="hint">Enter a URL on an <strong>allowlisted</strong> domain. The server will fetch it and display below. Only GET/HEAD are supported.</p>
+      <div class="row">
+        <input id="url" type="url" placeholder="https://example.org/" />
+        <button class="primary" id="go">Open</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <iframe id="view" title="Proxy View" sandbox="allow-scripts allow-forms allow-same-origin"></iframe>
+    </div>
+
+    <script>
+      const input = document.getElementById('url');
+      const view = document.getElementById('view');
+      const btn = document.getElementById('go');
+
+      function openUrl() {
+        const u = input.value.trim();
+        if (!u) return;
+        const proxied = '/proxy?url=' + encodeURIComponent(u);
+        view.src = proxied; // load in iframe
+      }
+
+      btn.addEventListener('click', openUrl);
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') openUrl(); });
+    </script>
+  </body>
+</html>
+```
+
+---
+
+## README.md
+
+````md
+# Safe Proxy Site
+
+A minimal **allowlisted** HTTP proxy with a simple UI. Intended for legitimate use (debugging, fetching public docs, CORS testing). Not an anonymity tool.
+
+## Features
+- 🌐 Forward-only proxy for **GET/HEAD**
+- 🛡️ **Allowlist required** — no open proxy behavior
+- 🔒 Basic hardening with Helmet & no cookie/auth forwarding
+- 📈 Rate limiting (configurable)
+- 🧪 Simple UI to try URLs
+
+## Quick start
+```bash
+# 1) Clone your repo and add files
+cp .env.example .env
+
+# 2) Edit .env to set allowed domains
+# e.g. ALLOWLIST=example.org,developer.mozilla.org
+
+# 3) Install & run
+npm install
+npm run start
+# Open http://localhost:3000
+````
+
+## Configuration
+
+* `PORT` — listen port (default 3000)
+* `ALLOWLIST` — comma-separated hostnames. Example: `example.org,sub.example.net`
+* `RATE_LIMIT` — requests per 15 minutes per IP (default 300)
+
+## Notes
+
+* This is **not** for bypassing paywalls, login requirements, DRM, or network controls.
+* Some sites send headers like `X-Frame-Options` or CSP that prevent embedding. The server strips the strictest variants, but many apps still won’t render inside an iframe; open in a new tab if needed.
+* Only public content should be requested; cookies and authorization headers are intentionally not forwarded.
+
+## Deploying
+
+Any Node 18+ host works. On providers that block generic proxies, self-host (a small VPS) is recommended.
+
+## License
+
+MIT
+
+```
+```
